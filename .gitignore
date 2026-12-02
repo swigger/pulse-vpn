@@ -1,0 +1,8 @@
+/target
+/worker/node_modules
+/worker/dist
+/worker/.wrangler
+credential.txt
+*.local.toml
+*.pem
+*.key

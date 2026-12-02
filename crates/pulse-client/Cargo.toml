@@ -1,0 +1,41 @@
+[package]
+name = "pulse-client"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+pulse-core = { path = "../pulse-core" }
+tokio.workspace = true
+bytes.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+http.workspace = true
+socket2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+base64.workspace = true
+rand.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+lru.workspace = true
+ipnet.workspace = true
+smoltcp.workspace = true
+hickory-proto.workspace = true
+axum.workspace = true
+reqwest.workspace = true
+arc-swap.workspace = true
+parking_lot.workspace = true
+libc.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.29", features = ["net", "socket", "ioctl", "uio"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Networking_WinSock", "Win32_NetworkManagement_IpHelper", "Win32_Foundation"] }
+
+[dev-dependencies]
+pulse-server = { path = "../pulse-server" }

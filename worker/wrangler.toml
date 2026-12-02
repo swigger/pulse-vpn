@@ -1,0 +1,7 @@
+name = "pulse-worker"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+
+[vars]
+CIPHER = "aes-128-gcm"
+WS_PATH = "/tunnel"

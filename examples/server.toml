@@ -1,0 +1,40 @@
+# Pulse VPS Server Reference Configuration (design.md §6.2)
+
+[server]
+log_level = "info"
+psk = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+cipher = "aes-128-gcm"
+udp_nat_timeout = 90
+max_udp_mappings_per_session = 512
+icmp_outbound = "direct"
+
+[server.native]
+enable = true
+listen_tcp = "0.0.0.0:4433"
+listen_udp = "0.0.0.0:4433"
+
+[server.ws]
+enable = true
+listen = "127.0.0.1:8443"
+path = "/ws/pulse"
+tls_enable = false
+tls_cert = ""
+tls_key = ""
+
+[server.uot]
+queue_packets = 32
+max_backlog_bytes = 32768
+sndbuf_bytes = 49152
+notsent_lowat = 16384
+write_timeout = 5
+keepalive_timeout = 75
+
+[upstream]
+type = "direct"
+udp = true
+
+[upstream.socks5]
+server = "127.0.0.1"
+port = 1080
+username = ""
+password = ""

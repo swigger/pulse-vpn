@@ -1,0 +1,110 @@
+# Pulse Client Reference Configuration (design.md §6.1)
+# Generate a 32-byte Base64 PSK with: pulse keygen
+
+[general]
+log_level = "info"
+control_listen = "127.0.0.1:9090"
+ipv6 = false
+outbound_fwmark = 256
+
+[inbounds.mixed]
+enable = true
+listen = "0.0.0.0:7890"
+allow_lan = true
+sniff_http_sni = true
+
+[inbounds.tproxy]
+enable = false
+listen_tcp = "0.0.0.0:7891"
+listen_udp = "0.0.0.0:7891"
+sniff_http_sni = true
+
+[inbounds.tun]
+enable = false
+interface_name = "pulse0"
+mtu = 1360
+inet4_address = "198.18.0.1/16"
+inet6_address = "fdfe:dcba:9876::1/64"
+auto_route = true
+strict_route = true
+hotspot_share = true
+bypass_subnets = ["192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12"]
+icmp_echo = "proxy"
+dns_hijack = ["any:53"]
+
+[dns]
+enable = false
+listen = "198.18.0.2:53"
+mode = "fake-ip"
+fake_ip_range = "198.18.0.3-198.18.255.254"
+
+[dns.fixed_hosts_map]
+"router.local" = "192.168.1.1"
+"nas.home" = "192.168.1.100"
+
+[dns.options]
+fake_ip_filter = ["*.lan", "*.local", "time.*.com", "ntp.*.com"]
+follow_routing_rules = true
+upstream_direct = ["223.5.5.5:53", "119.29.29.29:53"]
+upstream_proxy = ["https://1.1.1.1/dns-query", "8.8.8.8:53"]
+
+[[outbounds]]
+tag = "vps-main"
+type = "pulse-native"
+server = "1.2.3.4"
+port = 4433
+psk = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+cipher = "aes-128-gcm"
+udp = true
+udp_disabled_action = "drop"
+drop_quic = false
+udp_nat_timeout = 90
+
+[[outbounds]]
+tag = "cf-vps-relay"
+type = "pulse-ws"
+url = "wss://relay.example.com/ws/pulse"
+edge_ip = ""
+sni = "relay.example.com"
+psk = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+cipher = "aes-128-gcm"
+udp = true
+udp_disabled_action = "drop"
+icmp_over_uot = true
+uot_drop_quic = true
+uot_drop_udp_443 = false
+uot_queue_packets = 32
+uot_max_backlog_bytes = 32768
+uot_sndbuf_bytes = 49152
+uot_notsent_lowat = 16384
+uot_keepalive_interval = 30
+uot_keepalive_timeout = 10
+uot_write_timeout = 5
+uot_idle_close = 300
+
+[[outbounds]]
+tag = "cf-worker"
+type = "pulse-ws"
+url = "wss://pulse-worker.example.workers.dev/tunnel"
+edge_ip = ""
+psk = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+cipher = "aes-128-gcm"
+udp = false
+udp_disabled_action = "drop"
+
+[[outbound_groups]]
+tag = "failover"
+type = "failover"
+members = ["vps-main", "cf-vps-relay", "cf-worker"]
+health_check_interval = 15
+icmp_fallback_action = "fake_reply"
+
+[routing]
+default_outbound = "failover"
+rules = [
+  "GEOSITE,CN,DIRECT",
+  "DOMAIN-SUFFIX,cn,DIRECT",
+  "IP-CIDR,192.168.0.0/16,DIRECT",
+  "GEOIP,CN,DIRECT",
+  "MATCH,failover",
+]
