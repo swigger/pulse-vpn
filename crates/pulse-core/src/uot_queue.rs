@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::net::TcpStream as StdTcpStream;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -261,13 +261,17 @@ pub fn tune_uot_tcp_stream(stream: &tokio::net::TcpStream, cfg: &UotQueueConfig)
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn apply_tcp_notsent_lowat(stream: &tokio::net::TcpStream, lowat: usize) {
     use std::os::fd::AsRawFd;
+    #[cfg(target_os = "linux")]
+    const OPT_TCP_NOTSENT_LOWAT: libc::c_int = libc::TCP_NOTSENT_LOWAT;
+    #[cfg(target_os = "macos")]
+    const OPT_TCP_NOTSENT_LOWAT: libc::c_int = 0x201; // XNU <netinet/tcp.h> TCP_NOTSENT_LOWAT
     let fd = stream.as_raw_fd();
     let val = lowat as libc::c_int;
     unsafe {
         libc::setsockopt(
             fd,
             libc::IPPROTO_TCP,
-            libc::TCP_NOTSENT_LOWAT,
+            OPT_TCP_NOTSENT_LOWAT,
             &val as *const libc::c_int as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
@@ -324,6 +328,118 @@ pub fn set_socket_fwmark(_sock: &Socket, _fwmark: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Physical outbound interface index used for Windows `IP_UNICAST_IF` and macOS `IP_BOUND_IF`
+/// routing loop prevention (design.md §5.1.4). `0` means disabled / default routing.
+static OUTBOUND_IFINDEX: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_outbound_bind_ifindex(ifindex: u32) {
+    OUTBOUND_IFINDEX.store(ifindex, Ordering::Release);
+}
+
+pub fn get_outbound_bind_ifindex() -> u32 {
+    OUTBOUND_IFINDEX.load(Ordering::Acquire)
+}
+
+/// Apply cross-platform routing loop prevention on an outbound socket:
+/// - Linux: `SO_MARK` (`fwmark`)
+/// - Windows: `IP_UNICAST_IF` (big-endian ifindex) / `IPV6_UNICAST_IF`
+/// - macOS: `IP_BOUND_IF` / `IPV6_BOUND_IF`
+/// Skipped automatically for loopback destinations so localhost services remain reachable.
+pub fn bind_outbound_socket(
+    sock: &Socket,
+    is_ipv6: bool,
+    is_loopback: bool,
+    fwmark: u32,
+) -> std::io::Result<()> {
+    if is_loopback {
+        return Ok(());
+    }
+    set_socket_fwmark(sock, fwmark)?;
+    apply_platform_if_bind(sock, is_ipv6)
+}
+
+#[cfg(target_os = "windows")]
+fn apply_platform_if_bind(sock: &Socket, is_ipv6: bool) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        setsockopt, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, IP_UNICAST_IF, SOCKET,
+    };
+
+    let ifindex = get_outbound_bind_ifindex();
+    if ifindex == 0 {
+        return Ok(());
+    }
+    let raw = sock.as_raw_socket() as SOCKET;
+    let rc = unsafe {
+        if is_ipv6 {
+            let val: u32 = ifindex;
+            setsockopt(
+                raw,
+                IPPROTO_IPV6 as i32,
+                IPV6_UNICAST_IF as i32,
+                &val as *const u32 as *const u8,
+                std::mem::size_of::<u32>() as i32,
+            )
+        } else {
+            // WinSock IP_UNICAST_IF requires network byte order (big-endian)!
+            let val: u32 = ifindex.to_be();
+            setsockopt(
+                raw,
+                IPPROTO_IP as i32,
+                IP_UNICAST_IF as i32,
+                &val as *const u32 as *const u8,
+                std::mem::size_of::<u32>() as i32,
+            )
+        }
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn apply_platform_if_bind(sock: &Socket, is_ipv6: bool) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let ifindex = get_outbound_bind_ifindex();
+    if ifindex == 0 {
+        return Ok(());
+    }
+    const IP_BOUND_IF: libc::c_int = 25;
+    const IPV6_BOUND_IF: libc::c_int = 125;
+    let fd = sock.as_raw_fd();
+    let val: u32 = ifindex;
+    let rc = unsafe {
+        if is_ipv6 {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_IPV6,
+                IPV6_BOUND_IF,
+                &val as *const u32 as *const libc::c_void,
+                std::mem::size_of::<u32>() as libc::socklen_t,
+            )
+        } else {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_IP,
+                IP_BOUND_IF,
+                &val as *const u32 as *const libc::c_void,
+                std::mem::size_of::<u32>() as libc::socklen_t,
+            )
+        }
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn apply_platform_if_bind(_sock: &Socket, _is_ipv6: bool) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Apply `SO_REUSEPORT` where supported (Linux/BSD/macOS) for multi-core UDP scaling.
 #[cfg(unix)]
 pub fn set_socket_reuse_port(sock: &Socket) -> std::io::Result<()> {
@@ -335,19 +451,20 @@ pub fn set_socket_reuse_port(_sock: &Socket) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Helper to create a connected outbound `tokio::net::TcpStream` with optional Linux `SO_MARK`.
+/// Helper to create a connected outbound `tokio::net::TcpStream` with cross-platform loop prevention.
 pub async fn connect_tcp_with_mark(
     addr: std::net::SocketAddr,
     fwmark: u32,
 ) -> std::io::Result<tokio::net::TcpStream> {
-    let domain = if addr.is_ipv4() {
-        socket2::Domain::IPV4
-    } else {
+    let is_ipv6 = addr.is_ipv6();
+    let domain = if is_ipv6 {
         socket2::Domain::IPV6
+    } else {
+        socket2::Domain::IPV4
     };
     let sock = Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
     sock.set_nonblocking(true)?;
-    set_socket_fwmark(&sock, fwmark)?;
+    bind_outbound_socket(&sock, is_ipv6, addr.ip().is_loopback(), fwmark)?;
     let _ = sock.set_nodelay(true);
 
     match sock.connect(&addr.into()) {

@@ -173,13 +173,92 @@ impl DnsEngine {
         &self.reverse_nat
     }
 
-    /// Starts UDP + TCP built-in DNS listeners on `dns.listen` (e.g. `198.18.0.2:53`).
-    pub async fn serve(self: Arc<Self>) -> Result<()> {
+    /// Starts UDP + TCP built-in DNS listeners on `dns.listen` (e.g. `198.18.0.2:53` or `34.8.0.2:53`)
+    /// plus any `dns.extra_listen` addresses. On Windows with `tun_enabled && hotspot_share`, also
+    /// resiliently binds `192.168.137.1:53` (UDP+TCP) once Mobile Hotspot is up so phones bypass
+    /// Windows ICS (`ipnathlp.dll`) DNS proxy bugs while keeping the host PC 100% isolated.
+    pub async fn serve(self: Arc<Self>, tun_enabled: bool, hotspot_share: bool) -> Result<()> {
+        let mut extra_addrs: Vec<SocketAddr> = Vec::new();
+        for s in &self.cfg.load().extra_listen {
+            if let Ok(a) = s.parse::<SocketAddr>() {
+                if !extra_addrs.contains(&a) {
+                    extra_addrs.push(a);
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if tun_enabled && hotspot_share {
+            let ics_dns: SocketAddr = "192.168.137.1:53".parse().unwrap();
+            if !extra_addrs.contains(&ics_dns) {
+                extra_addrs.push(ics_dns);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = hotspot_share;
+
+        for addr in extra_addrs {
+            let eng = self.clone();
+            tokio::spawn(async move {
+                eng.serve_resilient_listener(addr).await;
+            });
+        }
+
         let listen = self.cfg.load().listen.clone();
-        let udp = Arc::new(UdpSocket::bind(&listen).await?);
+        let udp = match UdpSocket::bind(&listen).await {
+            Ok(u) => Arc::new(u),
+            Err(e) if tun_enabled && e.kind() == std::io::ErrorKind::AddrNotAvailable => {
+                info!(
+                    "Built-in DNS {listen} is virtual (not a local host IP); serving DNS directly via TUN dns_hijack"
+                );
+                std::future::pending::<()>().await;
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
         let tcp = TcpListener::bind(&listen).await?;
         info!("Pulse Built-in DNS listening on UDP+TCP {listen}");
+        self.serve_sockets(udp, tcp, None).await;
+        Ok(())
+    }
 
+    async fn serve_resilient_listener(self: Arc<Self>, addr: SocketAddr) {
+        let mut was_missing = false;
+        loop {
+            // Check whether `addr.ip()` is currently assigned to a live host interface
+            let probe = SocketAddr::new(addr.ip(), 0);
+            if UdpSocket::bind(probe).await.is_err() {
+                was_missing = true;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+            if was_missing {
+                // Give Windows SharedAccess ~1.5s to finish binding 0.0.0.0:53 & DHCP Option 6 first
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                was_missing = false;
+            }
+            match (UdpSocket::bind(addr).await, TcpListener::bind(addr).await) {
+                (Ok(u), Ok(t)) => {
+                    info!(
+                        "Pulse Hotspot/Extra DNS listening directly on UDP+TCP {addr} (bypasses ICS DNS proxy)"
+                    );
+                    self.clone().serve_sockets(Arc::new(u), t, Some(addr)).await;
+                    info!("Hotspot/Extra DNS listener on {addr} stopped (interface down); will auto-rebind when back");
+                    was_missing = true;
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    debug!("Extra DNS bind {addr} deferred: {e}");
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+            }
+        }
+    }
+
+    async fn serve_sockets(
+        self: Arc<Self>,
+        udp: Arc<UdpSocket>,
+        tcp: TcpListener,
+        watch_addr: Option<SocketAddr>,
+    ) {
         let eng_udp = self.clone();
         let udp_sock = udp.clone();
         let udp_task = tokio::spawn(async move {
@@ -189,6 +268,7 @@ impl DnsEngine {
                     Ok(v) => v,
                     Err(e) => {
                         debug!("DNS UDP recv error: {e}");
+                        tokio::time::sleep(Duration::from_millis(20)).await;
                         continue;
                     }
                 };
@@ -208,33 +288,51 @@ impl DnsEngine {
             loop {
                 let (mut stream, _) = match tcp.accept().await {
                     Ok(v) => v,
-                    Err(_) => continue,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
                 };
                 let eng = eng_tcp.clone();
                 tokio::spawn(async move {
                     let mut len_buf = [0u8; 2];
-                    if stream.read_exact(&mut len_buf).await.is_err() {
-                        return;
-                    }
-                    let qlen = u16::from_be_bytes(len_buf) as usize;
-                    if qlen == 0 || qlen > 4096 {
-                        return;
-                    }
-                    let mut q = vec![0u8; qlen];
-                    if stream.read_exact(&mut q).await.is_err() {
-                        return;
-                    }
-                    if let Ok(resp) = eng.handle_dns_packet(&q).await {
-                        let rlen = (resp.len() as u16).to_be_bytes();
-                        let _ = stream.write_all(&rlen).await;
-                        let _ = stream.write_all(&resp).await;
+                    while stream.read_exact(&mut len_buf).await.is_ok() {
+                        let qlen = u16::from_be_bytes(len_buf) as usize;
+                        if qlen == 0 || qlen > 4096 {
+                            break;
+                        }
+                        let mut q = vec![0u8; qlen];
+                        if stream.read_exact(&mut q).await.is_err() {
+                            break;
+                        }
+                        if let Ok(resp) = eng.handle_dns_packet(&q).await {
+                            let rlen = (resp.len() as u16).to_be_bytes();
+                            if stream.write_all(&rlen).await.is_err()
+                                || stream.write_all(&resp).await.is_err()
+                            {
+                                break;
+                            }
+                        }
                     }
                 });
             }
         });
 
-        let _ = tokio::join!(udp_task, tcp_task);
-        Ok(())
+        if let Some(waddr) = watch_addr {
+            let probe = SocketAddr::new(waddr.ip(), 0);
+            let mut tick = tokio::time::interval(Duration::from_secs(4));
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                if UdpSocket::bind(probe).await.is_err() {
+                    break;
+                }
+            }
+            udp_task.abort();
+            tcp_task.abort();
+        } else {
+            let _ = tokio::join!(udp_task, tcp_task);
+        }
     }
 
     /// Strict design.md §5.2 DNS resolution pipeline!
@@ -441,7 +539,12 @@ impl DnsEngine {
             Some(socket2::Protocol::UDP),
         )?;
         sock.set_nonblocking(true)?;
-        pulse_core::uot_queue::set_socket_fwmark(&sock, self.fwmark)?;
+        pulse_core::uot_queue::bind_outbound_socket(
+            &sock,
+            addr.is_ipv6(),
+            addr.ip().is_loopback(),
+            self.fwmark,
+        )?;
         let bind_addr: SocketAddr = if addr.is_ipv4() {
             "0.0.0.0:0".parse().unwrap()
         } else {

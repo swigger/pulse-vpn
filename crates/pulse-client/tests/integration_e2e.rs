@@ -32,6 +32,17 @@ async fn free_tcp_port() -> u16 {
     l.local_addr().unwrap().port()
 }
 
+async fn free_tcp_and_udp_port() -> u16 {
+    for _ in 0..64 {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        if UdpSocket::bind(("127.0.0.1", port)).await.is_ok() {
+            return port;
+        }
+    }
+    free_tcp_port().await
+}
+
 async fn free_udp_port() -> u16 {
     let u = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     u.local_addr().unwrap().port()
@@ -473,13 +484,139 @@ default_outbound = "n1"
 }
 
 #[tokio::test]
+async fn test_tun_utun_naming_icmp_and_multidevice_hotspot_udp() {
+    use pulse_client::tun_driver::parse_utun_unit;
+
+    // 1. Verify cross-platform utun# default naming & parser
+    let default_tun = TunInboundConfig::default();
+    assert_eq!(default_tun.interface_name, "utun100");
+    assert_eq!(parse_utun_unit("utun0"), Some(0));
+    assert_eq!(parse_utun_unit("utun88"), Some(88));
+    assert_eq!(parse_utun_unit("utun100"), Some(100));
+    assert_eq!(parse_utun_unit("utun"), None);
+    assert_eq!(parse_utun_unit("pulse0"), None);
+    assert_eq!(parse_utun_unit("utun12x"), None);
+
+    // 2. Verify gateway/DNS ICMP ping reply + multi-device hotspot UDP port collision isolation
+    let udp_echo = spawn_udp_echo_server().await;
+    let psk = Psk::generate().to_base64();
+    let cli_cfg = ClientConfig::from_toml_str(&format!(
+        r#"
+[[outbounds]]
+tag = "n1"
+type = "pulse-native"
+server = "127.0.0.1"
+port = 1
+psk = "{psk}"
+[routing]
+default_outbound = "DIRECT"
+rules = ["MATCH,DIRECT"]
+"#
+    ))
+    .unwrap();
+    let router = Arc::new(ArcSwap::from_pointee(Router::from_config(&cli_cfg.routing)));
+    let active_udp = Arc::new(AtomicBool::new(true));
+    let dns = Arc::new(
+        DnsEngine::new(cli_cfg.dns.clone(), router.clone(), false, 0, active_udp.clone()).unwrap(),
+    );
+    let metrics = Arc::new(PulseMetrics::default());
+    let slab_pool = SlabPool::new(4, 8);
+    let outbounds = OutboundManager::from_config(
+        &cli_cfg,
+        slab_pool.clone(),
+        metrics,
+        dns.clone(),
+        active_udp,
+    )
+    .unwrap();
+    let ctx = InboundContext {
+        router,
+        dns,
+        outbounds,
+        connections: Arc::new(ConnectionTracker::new()),
+        slab_pool,
+    };
+
+    let (tun_tx, mut tun_rx) = mpsc::channel::<Vec<u8>>(32);
+    let mut tun_cfg = TunInboundConfig::default();
+    tun_cfg.enable = true;
+    tun_cfg.icmp_echo = "drop".into(); // Even when icmp_echo="drop", local gw/dns MUST reply!
+    let mut proc = TunPacketProcessor::new(tun_cfg, ctx, tun_tx);
+
+    // Ping TUN gateway 198.18.0.1 from hotspot phone 192.168.137.10
+    let mut ping = vec![0u8; 32];
+    ping[0] = 0x45;
+    ping[2..4].copy_from_slice(&32u16.to_be_bytes());
+    ping[8] = 64;
+    ping[9] = 1; // ICMP
+    ping[12..16].copy_from_slice(&[192, 168, 137, 10]);
+    ping[16..20].copy_from_slice(&[198, 18, 0, 1]);
+    ping[20] = 8; // Echo Request
+    ping[24..26].copy_from_slice(&0x1234u16.to_be_bytes());
+    ping[26..28].copy_from_slice(&0x0001u16.to_be_bytes());
+    ping[28..32].copy_from_slice(b"PING");
+    proc.handle_packet(ping).await;
+
+    let pong_raw = tokio::time::timeout(Duration::from_secs(1), tun_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let pong = parse_ipv4(&pong_raw).unwrap();
+    assert_eq!(pong.protocol, 1);
+    assert_eq!(pong.src_ip, Ipv4Addr::new(198, 18, 0, 1));
+    assert_eq!(pong.dst_ip, Ipv4Addr::new(192, 168, 137, 10));
+    assert_eq!(pong.payload[0], 0); // Echo Reply
+    assert_eq!(&pong.payload[8..12], b"PING");
+
+    // Two hotspot phones (192.168.137.10 and 192.168.137.20) using IDENTICAL src_port=50000!
+    let IpAddr::V4(echo_ip) = udp_echo.ip() else {
+        panic!("expected ipv4 echo");
+    };
+    let pkt1 = build_ipv4_udp_packet(
+        Ipv4Addr::new(192, 168, 137, 10),
+        50000,
+        echo_ip,
+        udp_echo.port(),
+        b"phone-A",
+    );
+    let pkt2 = build_ipv4_udp_packet(
+        Ipv4Addr::new(192, 168, 137, 20),
+        50000,
+        echo_ip,
+        udp_echo.port(),
+        b"phone-B",
+    );
+    proc.handle_packet(pkt1).await;
+    proc.handle_packet(pkt2).await;
+
+    let mut got_a = false;
+    let mut got_b = false;
+    for _ in 0..2 {
+        let r = tokio::time::timeout(Duration::from_secs(2), tun_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ip = parse_ipv4(&r).unwrap();
+        assert_eq!(ip.protocol, 17);
+        let payload = &ip.payload[8..];
+        if ip.dst_ip == Ipv4Addr::new(192, 168, 137, 10) && payload == b"phone-A" {
+            got_a = true;
+        }
+        if ip.dst_ip == Ipv4Addr::new(192, 168, 137, 20) && payload == b"phone-B" {
+            got_b = true;
+        }
+    }
+    assert!(got_a && got_b, "both hotspot phones must receive isolated UDP replies");
+}
+
+#[tokio::test]
 async fn test_full_e2e_native_ws_uot_socks5_quic_and_api() {
     let psk = Psk::generate().to_base64();
     let tcp_echo = spawn_tcp_echo_server().await;
     let udp_echo = spawn_udp_echo_server().await;
     let mock_s5 = spawn_mock_socks5_server("testuser", "testpass").await;
 
-    let native_port = free_tcp_port().await;
+    let native_port = free_tcp_and_udp_port().await;
     let ws_port = free_tcp_port().await;
     let mixed_port = free_tcp_port().await;
     let api_port = free_tcp_port().await;

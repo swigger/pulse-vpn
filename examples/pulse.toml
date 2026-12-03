@@ -21,7 +21,7 @@ sniff_http_sni = true
 
 [inbounds.tun]
 enable = false
-interface_name = "pulse0"
+interface_name = "utun100"
 mtu = 1360
 inet4_address = "198.18.0.1/16"
 inet6_address = "fdfe:dcba:9876::1/64"

@@ -161,9 +161,33 @@ async fn run_doctor(config: Option<PathBuf>) -> Result<()> {
         );
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
     {
-        println!("TUN / TPROXY     : Mixed proxy ready (TPROXY is Linux-only; TUN requires admin/Wintun)");
+        let mut found_wintun = None;
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(p) = exe.parent().map(|d| d.join("wintun.dll")) {
+                if p.exists() {
+                    found_wintun = Some(p.display().to_string());
+                }
+            }
+        }
+        if found_wintun.is_none() && std::path::Path::new("wintun.dll").exists() {
+            found_wintun = Some("wintun.dll (cwd)".into());
+        }
+        println!(
+            "Wintun DLL       : {}",
+            found_wintun.unwrap_or_else(|| "NOT FOUND next to pulse.exe (place wintun.dll next to pulse.exe for TUN mode)".into())
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        println!("macOS utun       : Supported (native com.apple.net.utun_control; requires sudo for utun# & IP_BOUND_IF)");
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        println!("TUN / TPROXY     : Mixed proxy ready");
     }
 
     if let Some(path) = config {

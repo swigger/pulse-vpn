@@ -19,7 +19,7 @@ use pulse_core::quic::QuicDetector;
 use pulse_core::replay::{unix_timestamp_ms, unix_timestamp_secs};
 use pulse_core::slab::SlabPool;
 use pulse_core::uot_queue::{
-    connect_tcp_with_mark, query_tcp_outq_bytes, set_socket_fwmark, tune_uot_tcp_stream,
+    bind_outbound_socket, connect_tcp_with_mark, query_tcp_outq_bytes, tune_uot_tcp_stream,
     EnqueueResult, UotChannelState, UotCongestionQueue, UotQueueConfig,
 };
 use pulse_core::ws_stream::WsByteStream;
@@ -426,7 +426,7 @@ impl PulseNativeOutbound {
         };
         let raw = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
         raw.set_nonblocking(true)?;
-        set_socket_fwmark(&raw, self.fwmark)?;
+        bind_outbound_socket(&raw, server_addr.is_ipv6(), server_addr.ip().is_loopback(), self.fwmark)?;
         let bind_addr: SocketAddr = if server_addr.is_ipv4() {
             "0.0.0.0:0".parse().unwrap()
         } else {
@@ -1622,7 +1622,7 @@ impl OutboundManager {
         };
         let raw = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
         raw.set_nonblocking(true)?;
-        set_socket_fwmark(&raw, self.fwmark)?;
+        bind_outbound_socket(&raw, dst.is_ipv6(), dst.ip().is_loopback(), self.fwmark)?;
         let bind_addr: SocketAddr = if dst.is_ipv4() {
             "0.0.0.0:0".parse().unwrap()
         } else {

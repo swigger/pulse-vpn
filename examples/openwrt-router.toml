@@ -1,0 +1,75 @@
+# Pulse ARM64 Linux / OpenWrt Router Example Configuration
+# Binary: pulse-linux-arm64 (static musl, zero glibc/libstdc++ dependency)
+# Requires kernel TUN module: `opkg install kmod-tun`
+# Start: `/usr/bin/pulse run -c /etc/pulse/pulse.toml`
+
+[general]
+log_level = "info"
+control_listen = "0.0.0.0:9090"
+ipv6 = false
+outbound_fwmark = 256  # 0x100: prevents policy-routing loops (ip rule pref 990)
+
+[inbounds.mixed]
+enable = true
+listen = "0.0.0.0:7890"
+allow_lan = true
+sniff_http_sni = true
+
+[inbounds.tun]
+enable = true
+interface_name = "utun100"
+inet4_address = "198.18.0.1/16"
+mtu = 1400
+auto_route = true       # Installs OpenWrt/BusyBox-safe policy rules (table 100 + fwmark bypass)
+hotspot_share = true    # Enables ip_forward=1 & relaxes rp_filter for LAN/Wi-Fi clients
+dns_hijack = ["any:53"] # Intercepts UDP+TCP port 53 from all LAN/Wi-Fi devices
+icmp_echo = "fake_reply"
+bypass_subnets = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+
+[dns]
+enable = true
+listen = "198.18.0.2:53"
+mode = "fake-ip"
+fake_ip_range = "198.18.0.3-198.18.255.254"
+
+[dns.options]
+fake_ip_filter = ["*.lan", "*.local"]
+follow_routing_rules = true
+upstream_direct = ["223.5.5.5:53"]
+upstream_proxy = ["https://1.1.1.1/dns-query"]
+
+[[outbounds]]
+tag = "vps-main"
+type = "pulse-native"
+server = "1.2.3.4"
+port = 4433
+psk = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+cipher = "aes-128-gcm"
+udp = true
+
+[[outbounds]]
+tag = "cf-vps-relay"
+type = "pulse-ws"
+url = "wss://relay.example.com/ws/secret"
+edge_ip = "172.64.52.1"
+sni = "relay.example.com"
+psk = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+cipher = "aes-128-gcm"
+udp = true
+uot_drop_quic = true
+
+[[outbound_groups]]
+tag = "failover"
+type = "failover"
+members = ["vps-main", "cf-vps-relay"]
+health_check_interval = 15
+icmp_fallback_action = "fake_reply"
+
+[routing]
+default_outbound = "failover"
+rules = [
+  "GEOSITE,CN,DIRECT",
+  "IP-CIDR,192.168.0.0/16,DIRECT",
+  "IP-CIDR,10.0.0.0/8,DIRECT",
+  "MATCH,failover"
+]

@@ -39,6 +39,10 @@ pub struct GeneralConfig {
     pub ipv6: bool,
     #[serde(default = "default_fwmark")]
     pub outbound_fwmark: u32,
+    /// Optional explicit physical outbound interface name (e.g. "Ethernet", "en0", "eth0")
+    /// for loop prevention; auto-detected when empty.
+    #[serde(default)]
+    pub outbound_interface: String,
 }
 
 impl Default for GeneralConfig {
@@ -48,6 +52,7 @@ impl Default for GeneralConfig {
             control_listen: default_control_listen(),
             ipv6: false,
             outbound_fwmark: default_fwmark(),
+            outbound_interface: String::new(),
         }
     }
 }
@@ -158,6 +163,10 @@ pub struct DnsConfig {
     pub enable: bool,
     #[serde(default = "default_dns_listen")]
     pub listen: String,
+    /// Optional additional UDP+TCP DNS listen addresses (e.g. `["192.168.137.1:53"]` for Windows Mobile Hotspot).
+    /// Binds resiliently once the interface IP comes up and auto-rebinds if the hotspot toggles.
+    #[serde(default)]
+    pub extra_listen: Vec<String>,
     #[serde(default = "default_dns_mode")]
     pub mode: String, // fake-ip | real-ip
     #[serde(default = "default_fake_ip_range")]
@@ -173,6 +182,7 @@ impl Default for DnsConfig {
         Self {
             enable: false,
             listen: default_dns_listen(),
+            extra_listen: Vec::new(),
             mode: default_dns_mode(),
             fake_ip_range: default_fake_ip_range(),
             fixed_hosts_map: HashMap::new(),
@@ -866,7 +876,7 @@ fn default_tproxy_listen() -> String {
     "0.0.0.0:7891".into()
 }
 fn default_tun_name() -> String {
-    "pulse0".into()
+    "utun100".into()
 }
 fn default_tun_mtu() -> u16 {
     1360
